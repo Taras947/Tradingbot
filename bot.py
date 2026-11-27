@@ -2,11 +2,28 @@ import time
 import requests
 import pandas as pd
 import telebot
+import os
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
 
-TOKEN = '8848023609:AAGsgp8u6XfQghpZFF0zvBorJ84g1nLTnFw'
-CHAT_ID = '5619629430'
-API_KEY = 'yvRIDnW6LALdUr11xawtDVIDji2p9pzIsjQALu8J3ZzhVJbd1ak7DuNjrpWrcmP7SLdrDQTjiqnChQg71orWA'
-SECRET_KEY = 'F6NM0FvTRTU6r9hAI6J2cKYfgBqD3FdaUaawYZdsAFSiDXQV5xRcO4oymN6nsy8iedF15sfOl2C2hERfOHQ'
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Bot is running")
+
+def run_dummy_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    server.serve_forever()
+
+threading.Thread(target=run_dummy_server, daemon=True).start()
+
+
+TOKEN = os.environ.get ('8848023609:AAGsgp8u6XfQghpZFF0zvBorJ84g1nLTnFw')
+CHAT_ID = os.environ.get ('5619629430')
+API_KEY = os.environ.get ('yvRIDnW6LALdUr11xawtDVIDji2p9pzIsjQALu8J3ZzhVJbd1ak7DuNjrpWrcmP7SLdrDQTjiqnChQg71orWA')
+SECRET_KEY = os.environ.get('F6NM0FvTRTU6r9hAI6J2cKYfgBqD3FdaUaawYZdsAFSiDXQV5xRcO4oymN6nsy8iedF15sfOl2C2hERfOHQ')
 BASE_URL = 'https://open-api-vst.bingx.com' # Для демо-рахунку VST
 
 SYMBOL = 'SOL-USDT'
