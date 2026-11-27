@@ -3,10 +3,10 @@ import requests
 import pandas as pd
 import telebot
 
-TOKEN = 'ВАШ_TELEGRAM_BOT_TOKEN'
-CHAT_ID = 'ВАШ_CHAT_ID'
-API_KEY = 'ВАШ_BINGX_API_KEY'
-SECRET_KEY = 'ВАШ_BINGX_SECRET_KEY'
+TOKEN = '8848023609:AAGsgp8u6XfQghpZFF0zvBorJ84g1nLTnFw'
+CHAT_ID = '5619629430'
+API_KEY = 'yvRIDnW6LALdUr11xawtDVIDji2p9pzIsjQALu8J3ZzhVJbd1ak7DuNjrpWrcmP7SLdrDQTjiqnChQg71orWA'
+SECRET_KEY = 'F6NM0FvTRTU6r9hAI6J2cKYfgBqD3FdaUaawYZdsAFSiDXQV5xRcO4oymN6nsy8iedF15sfOl2C2hERfOHQ'
 BASE_URL = 'https://open-api-vst.bingx.com' # Для демо-рахунку VST
 
 SYMBOL = 'SOL-USDT'
