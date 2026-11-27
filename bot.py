@@ -59,4 +59,16 @@ while True:
     except Exception as e:
         print('Цикл помилки:', e)
     time.sleep(30)
-    from flask import Flask; app = Flask(name); @app.route('/') def home(): return 'Bot is running'; if name == 'main': app.run(host='0.0.0.0', port=10000)
+    from flask import Flask
+
+app = Flask(__name__)
+
+
+@app.route("/")
+def home():
+    return "Bot is running"
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=10000)
+
