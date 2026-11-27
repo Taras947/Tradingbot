@@ -1,3 +1,4 @@
-pandas
-telebot
+Flask
+pyTelegramBotAPI
 requests
+pandas
