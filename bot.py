@@ -18,39 +18,41 @@ SECRET_KEY = (os.environ.get('SECRET_KEY') or '').strip()
 BASE_URL = 'https://open-api-vst.bingx.com'
 
 RISK_PERCENT = 0.15   # 15% від вільного депозиту на одну угоду
+LOOP_INTERVAL = 10    # Перевірка ринку та трейлінгу кожні 10 секунд
 
-# Індивідуальні налаштування під кожен інструмент (швидший інтрадей + трейлінг)
+# Швидкі інтрадей/скальп налаштування (5m тренд + 1m вхід)
 ASSETS = {
     'SOL-USDT': {
         'leverage': 10,
-        'sl': 0.010,          # 1.0% початковий стоп (-10% маржі при 10x)
-        'tp': 0.025,          # 2.5% стеля тейку (+25% маржі при 10x)
-        'be_trigger': 0.006,  # при +0.6% руху переводимо стоп у беззбиток
-        'trail_dist': 0.005,  # далі стоп тягнеться за ціною на відстані 0.5%
-        'vol_mult': 1.5,      # сплеск об'єму > 1.5x
+        'sl': 0.006,           # 0.6% початковий стоп (-6% маржі при 10x)
+        'tp': 0.018,           # 1.8% стеля тейку (+18% маржі при 10x)
+        'be_trigger': 0.0035,  # при +0.35% переводимо стоп у беззбиток
+        'trail_dist': 0.0025,  # далі стоп тягнеться за ціною на 0.25%
+        'vol_mult': 1.6,       # сплеск об'єму на 1m > 1.6x
         'qty_prec': 2,
         'price_prec': 3
     },
     'XAUT-USDT': {
         'leverage': 9,
-        'sl': 0.005,          # 0.5% початковий стоп
-        'tp': 0.012,          # 1.2% стеля тейку
-        'be_trigger': 0.004,  # при +0.4% руху переводимо стоп у беззбиток
-        'trail_dist': 0.003,  # далі стоп тягнеться на відстані 0.3%
-        'vol_mult': 1.4,      # сплеск об'єму > 1.4x
+        'sl': 0.0035,          # 0.35% початковий стоп
+        'tp': 0.010,           # 1.0% стеля тейку
+        'be_trigger': 0.0022,  # при +0.22% переводимо стоп у беззбиток
+        'trail_dist': 0.0015,  # далі стоп тягнеться на 0.15%
+        'vol_mult': 1.5,       # сплеск об'єму на 1m > 1.5x
         'qty_prec': 3,
         'price_prec': 2
     }
 }
 
-print(f"=== СТАРТ БОТА | TOKEN: {'OK' if TOKEN else 'ПУСТО'} | CHAT_ID: {CHAT_ID or 'ПУСТО'} | API_KEY: {'OK' if API_KEY else 'OK' if API_KEY else 'ПУСТО'} ===", flush=True)
+print(f"=== СТАРТ БОТА v3 | TOKEN: {'OK' if TOKEN else 'ПУСТО'} | CHAT_ID: {CHAT_ID or 'ПУСТО'} | API_KEY: {'OK' if API_KEY else 'ПУСТО'} ===", flush=True)
 
 bot = telebot.TeleBot(TOKEN) if TOKEN else None
 app = Flask(__name__)
 
 status_map = {sym: f"{sym}: очікування перевірки..." for sym in ASSETS}
 last_balance_info = "Баланс ще не перевірявся"
-trailing_state = {}  # Стан активного трейлінг-стопу по кожній монеті
+trailing_state = {}   # Стан активного трейлінгу
+active_trades = {}    # Зберігаємо відкриті угоди для фіксації їх закриття
 
 
 def get_status_text() -> str:
@@ -92,7 +94,6 @@ def get_available_balance() -> float:
     r = bingx_request('GET', '/openApi/swap/v2/user/balance')
     if r and r.get('code') == 0:
         return float(r.get('data', {}).get('balance', {}).get('availableMargin', 0.0))
-    print(f"Помилка балансу BingX: {r}", flush=True)
     return 0.0
 
 
@@ -101,6 +102,29 @@ def get_open_positions(symbol: str) -> list:
     if r and r.get('code') == 0:
         return [p for p in r.get('data', []) if float(p.get('positionAmt', 0)) != 0]
     return []
+
+
+def get_last_realized_pnl(symbol: str) -> tuple:
+    """Дістає останній зафіксований PnL та комісію по монеті з історії BingX."""
+    r = bingx_request('GET', '/openApi/swap/v2/user/income', {
+        'symbol': symbol,
+        'incomeType': 'REALIZED_PNL',
+        'limit': 5
+    })
+    pnl = None
+    if r and r.get('code') == 0 and r.get('data'):
+        pnl = float(r['data'][0].get('income', 0.0))
+
+    r_fee = bingx_request('GET', '/openApi/swap/v2/user/income', {
+        'symbol': symbol,
+        'incomeType': 'TRADING_FEE',
+        'limit': 5
+    })
+    fee = 0.0
+    if r_fee and r_fee.get('code') == 0 and r_fee.get('data'):
+        fee = float(r_fee['data'][0].get('income', 0.0))
+
+    return pnl, fee
 
 
 def set_leverage(symbol: str, position_side: str, leverage: int):
@@ -120,8 +144,44 @@ def send_tg(text: str):
             print(f"Помилка відправки в TG: {e}", flush=True)
 
 
+def notify_trade_closed(symbol: str, last_price: float, balance: float):
+    """Фіксує закриття угоди та шле повний звіт у Telegram."""
+    trade = active_trades.pop(symbol, None)
+    st = trailing_state.pop(symbol, None)
+    if not trade:
+        return
+
+    p_prec = ASSETS[symbol]['price_prec']
+    side = trade['side']
+    entry = trade['entry']
+    qty = trade['qty']
+    be_done = st.get('be_done', False) if st else False
+
+    time.sleep(1.5)  # Даємо біржі 1.5 сек записати транзакцію в історію
+    pnl, fee = get_last_realized_pnl(symbol)
+
+    if pnl is not None:
+        net_pnl = pnl + fee
+        icon = "✅" if net_pnl > 0 else ("🛡" if be_done and net_pnl > -15 else "🛑")
+        reason = "Трейлінг / Беззбиток" if be_done else ("Тейк-профіт" if pnl > 0 else "Стоп-лос / Вручну")
+        pnl_line = f"Результат: {pnl:+.2f} USDT (комісія {fee:.2f} | чистими: {net_pnl:+.2f} USDT)"
+    else:
+        diff = (last_price - entry) * qty if side == 'LONG' else (entry - last_price) * qty
+        icon = "✅" if diff > 0 else "🛑"
+        reason = "Трейлінг / Беззбиток" if be_done else "Стоп-лос / Тейк / Вручну"
+        pnl_line = f"Орієнт. PnL: {diff:+.2f} USDT"
+
+    duration_min = int((time.time() - trade['open_time']) / 60)
+    send_tg(
+        f"{icon} ЗАКРИТО {side} по {symbol}\n"
+        f"Причина: {reason} (тривалість: {duration_min} хв)\n"
+        f"Вхід: {entry:.{p_prec}f} → Вихід: ~{last_price:.{p_prec}f}\n"
+        f"{pnl_line}\n"
+        f"💰 Актуальний баланс: {balance:.2f} USDT"
+    )
+
+
 def update_sl_order(symbol: str, pos_side: str, quantity: float, new_sl: float) -> bool:
-    """Скасовує старі SL-ордери по парі і ставить новий STOP_MARKET на біржі."""
     open_orders = bingx_request('GET', '/openApi/swap/v2/trade/openOrders', {'symbol': symbol})
     if open_orders and open_orders.get('code') == 0:
         orders = open_orders.get('data', {}).get('orders', [])
@@ -146,7 +206,6 @@ def update_sl_order(symbol: str, pos_side: str, quantity: float, new_sl: float) 
 
 
 def manage_trailing_stop(symbol: str, pos: dict, current_price: float):
-    """Керує переведенням у беззбиток та підтягуванням стопу за ціною."""
     cfg = ASSETS[symbol]
     p_prec = cfg['price_prec']
     pos_side = pos.get('positionSide', 'LONG')
@@ -154,6 +213,14 @@ def manage_trailing_stop(symbol: str, pos: dict, current_price: float):
     quantity = abs(float(pos.get('positionAmt', 0)))
     if entry_price <= 0 or quantity <= 0:
         return
+
+    if symbol not in active_trades:
+        active_trades[symbol] = {
+            'side': pos_side,
+            'entry': entry_price,
+            'qty': quantity,
+            'open_time': time.time()
+        }
 
     state = trailing_state.get(symbol)
     if not state or state.get('side') != pos_side or abs(state.get('entry', 0) - entry_price) > 1e-6:
@@ -199,7 +266,7 @@ def manage_trailing_stop(symbol: str, pos: dict, current_price: float):
                     send_tg(f"🛡 {symbol} (SHORT): {tag} підтягнуто на {target_sl:.{p_prec}f} (профіт +{profit_pct*100:.2f}%)")
 
 
-def open_position(symbol: str, direction: str, price: float, balance: float):
+def open_position(symbol: str, direction: str, price: float, balance: float, rsi_val: float):
     cfg = ASSETS[symbol]
     leverage = cfg['leverage']
     sl_pct = cfg['sl']
@@ -212,7 +279,6 @@ def open_position(symbol: str, direction: str, price: float, balance: float):
         send_tg(f"⚠️ Сигнал {direction} по {symbol}, але замало балансу ({balance:.2f} USDT)")
         return
 
-    # Ліміт номіналу 95k USDT проти помилки BingX 101209
     notional = min(margin_usdt * leverage, 95000.0)
     quantity = round(notional / price, qty_prec)
     if quantity <= 0:
@@ -261,13 +327,20 @@ def open_position(symbol: str, direction: str, price: float, balance: float):
             'sl': sl_price,
             'be_done': False
         }
+        active_trades[symbol] = {
+            'side': position_side,
+            'entry': price,
+            'qty': quantity,
+            'open_time': time.time()
+        }
         icon = "🟢" if direction == 'LONG' else "🔴"
         coin_name = symbol.split('-')[0]
         msg = (
-            f"{icon} ВІДКРИТО {direction} по {symbol}\n"
-            f"Ціна входу: ~{price:.{price_prec}f}\n"
+            f"{icon} ВХІД {direction} по {symbol}\n"
+            f"Ціна: ~{price:.{price_prec}f} | RSI(5m): {rsi_val:.1f}\n"
             f"Об'єм: {quantity} {coin_name} (Маржа: {round(notional / leverage, 2):.2f} USDT | {leverage}x)\n"
-            f"🎯 TP: {tp_price} | 🛑 SL: {sl_price}"
+            f"🎯 TP: {tp_price} | 🛑 SL: {sl_price}\n"
+            f"🛡 Беззбиток активується при +{cfg['be_trigger']*100:.2f}%"
         )
     else:
         msg = f"❌ Помилка відкриття {direction} по {symbol}:\n{res}"
@@ -291,11 +364,10 @@ def close_all_positions():
                 'quantity': amt
             })
             results.append(f"{symbol} ({pos_side}): {'OK' if res.get('code') == 0 else res}")
-        trailing_state.pop(symbol, None)
 
     if not results:
         return "Відкритих позицій по SOL-USDT та XAUT-USDT немає."
-    return "Закриття позицій:\n" + "\n".join(results)
+    return "Ручне закриття позицій:\n" + "\n".join(results)
 
 
 def calc_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -306,20 +378,18 @@ def calc_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     return 100 - (100 / (1 + rs))
 
 
-def get_bingx_klines(symbol: str, interval='5m', limit=35):
+def get_bingx_klines(symbol: str, interval='1m', limit=35):
     url = f'{BASE_URL}/openApi/swap/v3/quote/klines'
     params = {'symbol': symbol, 'interval': interval, 'limit': limit}
     try:
         r = requests.get(url, params=params, timeout=5).json()
         if r.get('code') != 0:
-            print(f"Помилка свічок BingX ({symbol}): {r}", flush=True)
             return pd.DataFrame()
         df = pd.DataFrame(r['data'])
         for col in ['open', 'high', 'low', 'close', 'volume']:
             df[col] = df[col].astype(float)
         return df.iloc[::-1].reset_index(drop=True)
-    except Exception as e:
-        print(f'Помилка отримання даних ({symbol}):', e, flush=True)
+    except Exception:
         return pd.DataFrame()
 
 
@@ -330,23 +400,24 @@ def run_strategy():
     total_positions = 0
 
     for symbol, cfg in ASSETS.items():
-        df = get_bingx_klines(symbol, '5m', 30)
-        df_15m = get_bingx_klines(symbol, '15m', 35)
-        if df.empty or df_15m.empty:
+        # 1m — точка входу та імпульс об'єму, 5m — напрямок тренду та RSI
+        df_1m = get_bingx_klines(symbol, '1m', 30)
+        df_5m = get_bingx_klines(symbol, '5m', 35)
+        if df_1m.empty or df_5m.empty:
             status_map[symbol] = f"⚠️ {symbol}: немає даних від BingX"
             continue
 
-        df['EMA20'] = df['close'].ewm(span=20, adjust=False).mean()
-        df['Vol_MA'] = df['volume'].rolling(window=20).mean()
-        df_15m['EMA20'] = df_15m['close'].ewm(span=20, adjust=False).mean()
-        df_15m['RSI'] = calc_rsi(df_15m['close'], 14)
+        df_1m['EMA20'] = df_1m['close'].ewm(span=20, adjust=False).mean()
+        df_1m['Vol_MA'] = df_1m['volume'].rolling(window=20).mean()
+        df_5m['EMA20'] = df_5m['close'].ewm(span=20, adjust=False).mean()
+        df_5m['RSI'] = calc_rsi(df_5m['close'], 14)
 
-        curr = df.iloc[-1]
-        curr_15m = df_15m.iloc[-1]
-        rsi_val = curr_15m['RSI']
+        curr = df_1m.iloc[-1]
+        curr_5m = df_5m.iloc[-1]
+        rsi_val = curr_5m['RSI']
 
-        trend_up = curr_15m['close'] > curr_15m['EMA20']
-        trend_down = curr_15m['close'] < curr_15m['EMA20']
+        trend_up = curr_5m['close'] > curr_5m['EMA20']
+        trend_down = curr_5m['close'] < curr_5m['EMA20']
         vol_spike = curr['volume'] > (curr['Vol_MA'] * cfg['vol_mult'])
 
         positions = get_open_positions(symbol)
@@ -360,25 +431,28 @@ def run_strategy():
             if cur_sl:
                 sl_info = f" | Активний SL: {cur_sl:.{p_prec}f}"
         else:
+            if symbol in active_trades:
+                balance = get_available_balance()
+                notify_trade_closed(symbol, curr['close'], balance)
             trailing_state.pop(symbol, None)
 
         status_map[symbol] = (
             f"📊 {symbol} ({cfg['leverage']}x):\n"
-            f"Ціна: {curr['close']:.{p_prec}f} | RSI(15m): {rsi_val:.1f}\n"
-            f"5m EMA20: {curr['EMA20']:.{p_prec}f} | 15m EMA20: {curr_15m['EMA20']:.{p_prec}f}\n"
-            f"Об'єм: {curr['volume']:.0f} (сер: {curr['Vol_MA']:.0f} | поріг: x{cfg['vol_mult']})\n"
-            f"Тренд 15m: {'ВГОРУ' if trend_up else 'ВНИЗ'} | Позицій: {len(positions)}{sl_info}"
+            f"Ціна: {curr['close']:.{p_prec}f} | RSI(5m): {rsi_val:.1f}\n"
+            f"1m EMA20: {curr['EMA20']:.{p_prec}f} | 5m EMA20: {curr_5m['EMA20']:.{p_prec}f}\n"
+            f"Об'єм (1m): {curr['volume']:.0f} (сер: {curr['Vol_MA']:.0f} | поріг: x{cfg['vol_mult']})\n"
+            f"Тренд 5m: {'ВГОРУ' if trend_up else 'ВНИЗ'} | Позицій: {len(positions)}{sl_info}"
         )
 
         if positions:
             continue
 
-        # Вхід тільки при підтвердженому відкаті до 5m EMA20 + об'ємі + без екстремального RSI
+        # Швидкий вхід на 1m відкаті за трендом 5m без перекупленості/перепроданості
         if trend_up and rsi_val < 65 and vol_spike and curr['low'] <= curr['EMA20'] <= curr['close']:
-            open_position(symbol, 'LONG', curr['close'], balance)
+            open_position(symbol, 'LONG', curr['close'], balance, rsi_val)
             balance = get_available_balance()
         elif trend_down and rsi_val > 35 and vol_spike and curr['close'] <= curr['EMA20'] <= curr['high']:
-            open_position(symbol, 'SHORT', curr['close'], balance)
+            open_position(symbol, 'SHORT', curr['close'], balance, rsi_val)
             balance = get_available_balance()
 
     last_balance_info = (
@@ -390,7 +464,7 @@ def run_strategy():
 if bot:
     @bot.message_handler(commands=['start', 'status'])
     def handle_status(message):
-        bot.reply_to(message, f"🤖 GasHanter на зв'язку!\nВаш chat_id: {message.chat.id}\n\n{get_status_text()}")
+        bot.reply_to(message, f"🤖 GasHanter v3 (1m/5m Скальп) на зв'язку!\n\n{get_status_text()}")
 
     @bot.message_handler(commands=['close'])
     def handle_close(message):
@@ -402,12 +476,12 @@ if bot:
 
 
 def strategy_loop():
-    print("=== STRATEGY LOOP STARTED ===", flush=True)
+    print("=== STRATEGY LOOP v3 STARTED ===", flush=True)
     bal = get_available_balance()
     pairs = ", ".join(ASSETS.keys())
     send_tg(
-        f"🚀 GasHanter v2 (Трейлінг + RSI) запущено!\n"
-        f"Пари: {pairs}\n"
+        f"⚡ GasHanter v3 (1m + 5m швидкий режим) запущено!\n"
+        f"Пари: {pairs} | Цикл: {LOOP_INTERVAL} сек\n"
         f"Депозит: {bal:.2f} USDT | Вхід 15%: {round(bal * RISK_PERCENT, 2)} USDT"
     )
     while True:
@@ -415,27 +489,24 @@ def strategy_loop():
             run_strategy()
         except Exception as e:
             print('Цикл помилки:', e, flush=True)
-        time.sleep(30)
+        time.sleep(LOOP_INTERVAL)
 
 
 def telegram_polling():
     if not bot:
-        print("=== TELEGRAM POLLING СКАСОВАНО: НЕМАЄ TOKEN ===", flush=True)
         return
-    print("=== TELEGRAM POLLING STARTED ===", flush=True)
     while True:
         try:
             bot.remove_webhook()
             bot.infinity_polling(timeout=20, long_polling_timeout=10, skip_pending=True)
-        except Exception as e:
-            print('Помилка Telegram polling:', e, flush=True)
+        except Exception:
             time.sleep(5)
 
 
 @app.route("/")
 @app.route("/", methods=["HEAD"])
 def home():
-    return f"Bot is running | {get_status_text()}"
+    return f"Bot v3 is running | {get_status_text()}"
 
 
 if not os.environ.get("BOT_THREADS_STARTED"):
