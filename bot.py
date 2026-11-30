@@ -19,13 +19,13 @@ BASE_URL = 'https://open-api-vst.bingx.com'
 
 RISK_PERCENT = 0.15   # 15% від вільного депозиту на одну угоду
 LOOP_INTERVAL = 10    # Перевірка ринку та трейлінгу кожні 10 секунд
+COOLDOWN_SEC = 240    # 4 хвилини паузи по монеті після закриття угоди
 
-# Швидкі інтрадей/скальп налаштування (5m тренд + 1m вхід по закритих свічках)
 ASSETS = {
     'SOL-USDT': {
         'leverage': 10,
-        'sl': 0.006,           # 0.6% початковий стоп (-6% маржі при 10x)
-        'tp': 0.018,           # 1.8% стеля тейку (+18% маржі при 10x)
+        'sl': 0.006,           # 0.6% початковий стоп
+        'tp': 0.018,           # 1.8% стеля тейку
         'be_trigger': 0.0035,  # при +0.35% переводимо стоп у беззбиток
         'trail_dist': 0.0025,  # далі стоп тягнеться за ціною на 0.25%
         'vol_mult': 1.2,       # сплеск об'єму > 1.2x
@@ -44,7 +44,7 @@ ASSETS = {
     }
 }
 
-print(f"=== СТАРТ БОТА v3.1 | TOKEN: {'OK' if TOKEN else 'ПУСТО'} | CHAT_ID: {CHAT_ID or 'ПУСТО'} | API_KEY: {'OK' if API_KEY else 'ПУСТО'} ===", flush=True)
+print(f"=== СТАРТ БОТА v3.2 | TOKEN: {'OK' if TOKEN else 'ПУСТО'} | CHAT_ID: {CHAT_ID or 'ПУСТО'} | API_KEY: {'OK' if API_KEY else 'ПУСТО'} ===", flush=True)
 
 bot = telebot.TeleBot(TOKEN) if TOKEN else None
 app = Flask(__name__)
@@ -53,6 +53,7 @@ status_map = {sym: f"{sym}: очікування перевірки..." for sym 
 last_balance_info = "Баланс ще не перевірявся"
 trailing_state = {}   # Стан активного трейлінгу
 active_trades = {}    # Зберігаємо відкриті угоди для фіксації їх закриття
+cooldown_until = {}   # Таймер паузи після закриття угоди
 
 
 def get_status_text() -> str:
@@ -104,24 +105,29 @@ def get_open_positions(symbol: str) -> list:
     return []
 
 
-def get_last_realized_pnl(symbol: str) -> tuple:
+def get_last_realized_pnl(symbol: str, min_ts_ms: int = 0) -> tuple:
     r = bingx_request('GET', '/openApi/swap/v2/user/income', {
         'symbol': symbol,
         'incomeType': 'REALIZED_PNL',
-        'limit': 5
+        'limit': 10
     })
     pnl = None
     if r and r.get('code') == 0 and r.get('data'):
-        pnl = float(r['data'][0].get('income', 0.0))
+        valid = [x for x in r['data'] if int(x.get('time', 0)) >= min_ts_ms]
+        if valid:
+            latest = max(valid, key=lambda x: int(x.get('time', 0)))
+            pnl = float(latest.get('income', 0.0))
 
     r_fee = bingx_request('GET', '/openApi/swap/v2/user/income', {
         'symbol': symbol,
         'incomeType': 'TRADING_FEE',
-        'limit': 5
+        'limit': 10
     })
     fee = 0.0
     if r_fee and r_fee.get('code') == 0 and r_fee.get('data'):
-        fee = float(r_fee['data'][0].get('income', 0.0))
+        valid_fees = [x for x in r_fee['data'] if int(x.get('time', 0)) >= min_ts_ms]
+        if valid_fees:
+            fee = sum(float(x.get('income', 0.0)) for x in valid_fees)
 
     return pnl, fee
 
@@ -146,6 +152,7 @@ def send_tg(text: str):
 def notify_trade_closed(symbol: str, last_price: float, balance: float):
     trade = active_trades.pop(symbol, None)
     st = trailing_state.pop(symbol, None)
+    cooldown_until[symbol] = time.time() + COOLDOWN_SEC
     if not trade:
         return
 
@@ -154,9 +161,11 @@ def notify_trade_closed(symbol: str, last_price: float, balance: float):
     entry = trade['entry']
     qty = trade['qty']
     be_done = st.get('be_done', False) if st else False
+    open_ts_ms = int((trade['open_time'] - 5) * 1000)
 
-    time.sleep(1.5)
-    pnl, fee = get_last_realized_pnl(symbol)
+    time.sleep(2.5)
+    pnl, fee = get_last_realized_pnl(symbol, open_ts_ms)
+    balance = get_available_balance() or balance
 
     if pnl is not None:
         net_pnl = pnl + fee
@@ -175,7 +184,7 @@ def notify_trade_closed(symbol: str, last_price: float, balance: float):
         f"Причина: {reason} (тривалість: {duration_min} хв)\n"
         f"Вхід: {entry:.{p_prec}f} → Вихід: ~{last_price:.{p_prec}f}\n"
         f"{pnl_line}\n"
-        f"💰 Актуальний баланс: {balance:.2f} USDT"
+        f"⏳ Пауза {COOLDOWN_SEC // 60} хв | Баланс: {balance:.2f} USDT"
     )
 
 
@@ -400,7 +409,8 @@ def run_strategy():
     for symbol, cfg in ASSETS.items():
         df_1m = get_bingx_klines(symbol, '1m', 30)
         df_5m = get_bingx_klines(symbol, '5m', 35)
-        if df_1m.empty or df_5m.empty:
+        df_15m = get_bingx_klines(symbol, '15m', 35)
+        if df_1m.empty or df_5m.empty or df_15m.empty:
             status_map[symbol] = f"⚠️ {symbol}: немає даних від BingX"
             continue
 
@@ -408,23 +418,34 @@ def run_strategy():
         df_1m['Vol_MA'] = df_1m['volume'].shift(1).rolling(window=20).mean()
         df_5m['EMA20'] = df_5m['close'].ewm(span=20, adjust=False).mean()
         df_5m['RSI'] = calc_rsi(df_5m['close'], 14)
+        df_15m['EMA20'] = df_15m['close'].ewm(span=20, adjust=False).mean()
 
-        curr = df_1m.iloc[-1]       # Поточна жива ціна
-        prev = df_1m.iloc[-2]       # Остання повністю закрита 1m свічка
+        curr = df_1m.iloc[-1]
+        prev = df_1m.iloc[-2]
         curr_5m = df_5m.iloc[-1]
+        curr_15m = df_15m.iloc[-1]
         rsi_val = curr_5m['RSI']
 
-        trend_up = curr_5m['close'] > curr_5m['EMA20']
-        trend_down = curr_5m['close'] < curr_5m['EMA20']
+        # Старший фільтр 15m + 5m: заходимо лише коли обидва таймфрейми дивляться в один бік
+        trend_up = (curr_5m['close'] > curr_5m['EMA20']) and (curr_15m['close'] > curr_15m['EMA20'])
+        trend_down = (curr_5m['close'] < curr_5m['EMA20']) and (curr_15m['close'] < curr_15m['EMA20'])
+
+        if trend_up:
+            trend_label = "ВГОРУ (5m+15m)"
+        elif trend_down:
+            trend_label = "ВНИЗ (5m+15m)"
+        else:
+            trend_label = "ФЛЕТ / РОЗСИНХРОН"
 
         active_vol = max(prev['volume'], curr['volume'])
-        vol_spike = active_vol > (curr['Vol_MA'] * cfg['vol_mult'])
+        vol_spike = True if curr['Vol_MA'] == 0 else (active_vol > curr['Vol_MA'] * cfg['vol_mult'])
 
         positions = get_open_positions(symbol)
         total_positions += len(positions)
         p_prec = cfg['price_prec']
 
         sl_info = ""
+        just_closed = False
         if positions:
             manage_trailing_stop(symbol, positions[0], curr['close'])
             cur_sl = trailing_state.get(symbol, {}).get('sl')
@@ -434,17 +455,21 @@ def run_strategy():
             if symbol in active_trades:
                 balance = get_available_balance()
                 notify_trade_closed(symbol, curr['close'], balance)
+                just_closed = True
             trailing_state.pop(symbol, None)
+
+        rem_cd = max(0, int(cooldown_until.get(symbol, 0) - time.time()))
+        cd_info = f" | Пауза: {rem_cd}с" if rem_cd > 0 else ""
 
         status_map[symbol] = (
             f"📊 {symbol} ({cfg['leverage']}x):\n"
             f"Ціна: {curr['close']:.{p_prec}f} | RSI(5m): {rsi_val:.1f}\n"
-            f"1m EMA20: {curr['EMA20']:.{p_prec}f} | 5m EMA20: {curr_5m['EMA20']:.{p_prec}f}\n"
+            f"1m EMA20: {curr['EMA20']:.{p_prec}f} | 15m EMA20: {curr_15m['EMA20']:.{p_prec}f}\n"
             f"Об'єм (1m закр): {prev['volume']:.0f} (сер: {curr['Vol_MA']:.0f} | поріг: x{cfg['vol_mult']})\n"
-            f"Тренд 5m: {'ВГОРУ' if trend_up else 'ВНИЗ'} | Позицій: {len(positions)}{sl_info}"
+            f"Тренд: {trend_label} | Позицій: {len(positions)}{sl_info}{cd_info}"
         )
 
-        if positions:
+        if positions or just_closed or rem_cd > 0:
             continue
 
         pad = curr['EMA20'] * 0.0006
@@ -469,7 +494,7 @@ def run_strategy():
 if bot:
     @bot.message_handler(commands=['start', 'status'])
     def handle_status(message):
-        bot.reply_to(message, f"🤖 GasHanter v3.1 (1m/5m Скальп) на зв'язку!\n\n{get_status_text()}")
+        bot.reply_to(message, f"🤖 GasHanter v3.2 (15m+5m Тренд + Трейлінг) на зв'язку!\n\n{get_status_text()}")
 
     @bot.message_handler(commands=['close'])
     def handle_close(message):
@@ -481,11 +506,11 @@ if bot:
 
 
 def strategy_loop():
-    print("=== STRATEGY LOOP v3.1 STARTED ===", flush=True)
+    print("=== STRATEGY LOOP v3.2 STARTED ===", flush=True)
     bal = get_available_balance()
     pairs = ", ".join(ASSETS.keys())
     send_tg(
-        f"⚡ GasHanter v3.1 (закриті 1m свічки + швидкий трейлінг) запущено!\n"
+        f"⚡ GasHanter v3.2 (15m+5m фільтр + точний PnL + кулдаун 4 хв) запущено!\n"
         f"Пари: {pairs} | Цикл: {LOOP_INTERVAL} сек\n"
         f"Депозит: {bal:.2f} USDT | Вхід 15%: {round(bal * RISK_PERCENT, 2)} USDT"
     )
@@ -511,7 +536,7 @@ def telegram_polling():
 @app.route("/")
 @app.route("/", methods=["HEAD"])
 def home():
-    return f"Bot v3.1 is running | {get_status_text()}"
+    return f"Bot v3.2 is running | {get_status_text()}"
 
 
 if not os.environ.get("BOT_THREADS_STARTED"):
